@@ -1,3 +1,15 @@
+> [!NOTE]
+> **BrainLogicHub fork, used by the Zapia Flutter app.**
+>
+> Branch `gradle9-exec-operations` is upstream `super_native_extensions-v0.9.1` plus
+> [superlistapp/super_native_extensions#585](https://github.com/superlistapp/super_native_extensions/pull/585).
+> Gradle 9 removed `Project.exec()`, which the bundled cargokit Gradle plugin calls, so the Android build
+> fails on Flutter 3.50+. The fix runs those commands through `ExecOperations`.
+>
+> The app pulls `super_native_extensions` from this branch through `dependency_overrides` (it is a transitive
+> dependency of `super_clipboard`, `super_context_menu` and `super_drag_and_drop`). Delete this fork once
+> upstream publishes a release with the fix.
+
 # `super_native_extensions`
 
 See individual packages for details:

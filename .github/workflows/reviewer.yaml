@@ -1,0 +1,86 @@
+name: reviewer
+
+# The CI reviewer. It reads .github/review/REVIEWER.md from the base branch,
+# so a PR cannot soften the review it gets, and posts one review as claude[bot]:
+# inline findings, then an approval or a comment with the verdict. A NEEDS_CHANGE
+# verdict is a comment review, so a step after it dismisses the bot's earlier approvals.
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+
+concurrency:
+  group: reviewer-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  pull-requests: write
+  # The action trades the OIDC token for the Claude GitHub App's token
+  id-token: write
+
+jobs:
+  review:
+    # This repo is public: a PR from another fork gets no secrets, so only branches of this repo get a review.
+    if: >-
+      github.event.pull_request.draft == false
+      && github.actor != 'dependabot[bot]'
+      && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803  # v6.1.0
+        with:
+          fetch-depth: 0
+
+      - name: Load the prompt from the base branch
+        env:
+          BASE: ${{ github.event.pull_request.base.ref }}
+        run: |
+          {
+            echo "REVIEWER_PROMPT<<__REVIEWER__"
+            git show "origin/$BASE:.github/review/REVIEWER.md"
+            echo "__REVIEWER__"
+          } >> "$GITHUB_ENV"
+
+      - uses: anthropics/claude-code-action@6b6870e649b5ff408753befeaee5fc7989d4e6a9  # v1
+        with:
+          # A subscription token from `claude setup-token`, not an API key: runs bill the seat, not tokens
+          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          # The prompt decides what gets posted, not a second model
+          classify_inline_comments: "false"
+          prompt: |
+            REPO: ${{ github.repository }}
+            PR NUMBER: ${{ github.event.pull_request.number }}
+            BASE: ${{ github.event.pull_request.base.ref }}
+            HEAD: ${{ github.event.pull_request.head.sha }}
+
+            ${{ env.REVIEWER_PROMPT }}
+          claude_args: |
+            --model claude-opus-5-5
+            --max-turns 60
+            --allowedTools "Read,Grep,Glob,Bash(git diff:*),Bash(git log:*),Bash(git show:*),Bash(gh pr view:*),Bash(gh pr diff:*),Bash(gh pr review:*),Bash(gh api repos/${{ github.repository }}/pulls/${{ github.event.pull_request.number }}/comments:*),mcp__github_inline_comment__create_inline_comment"
+
+      - name: A NEEDS_CHANGE verdict retracts the bot's earlier approvals
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          BOT='claude[bot]'
+          REVIEWS="$RUNNER_TEMP/reviews.jsonl"
+          gh api --paginate "repos/$GH_REPO/pulls/$PR_NUMBER/reviews" --jq '.[] | @json' > "$REVIEWS"
+          VERDICT_AT=$(jq -rs --arg bot "$BOT" --arg head "$HEAD_SHA" \
+            '[.[] | select(.user.login == $bot and .commit_id == $head and (.body | contains("VERDICT: NEEDS_CHANGE")))]
+             | max_by(.submitted_at) | .submitted_at // empty' "$REVIEWS")
+          if [ -z "$VERDICT_AT" ]; then
+            echo "No NEEDS_CHANGE verdict on $HEAD_SHA; nothing to retract."
+            exit 0
+          fi
+          # Only approvals older than the verdict: a re-run on an old head must not touch newer ones
+          for id in $(jq -r --arg bot "$BOT" --arg at "$VERDICT_AT" \
+              'select(.user.login == $bot and .state == "APPROVED" and .submitted_at < $at) | .id' "$REVIEWS"); do
+            gh api -X PUT "repos/$GH_REPO/pulls/$PR_NUMBER/reviews/$id/dismissals" \
+              -f message="Retracted: the reviewer's verdict on $HEAD_SHA is NEEDS_CHANGE." > /dev/null
+            echo "Dismissed approval $id."
+          done
